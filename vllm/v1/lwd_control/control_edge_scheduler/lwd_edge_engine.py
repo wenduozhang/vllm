@@ -277,6 +277,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 msg.hidden_num_elements,
             )
             self.scheduler.unembed_notify_queue.append((connection_id, msg))
+            self.scheduler.lwd_note_c2e_received(connection_id)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
             return True
         return False

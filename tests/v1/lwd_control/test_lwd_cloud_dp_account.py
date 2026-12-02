@@ -55,3 +55,25 @@ def test_gate_uses_account_pending_chunk_limit() -> None:
 
     assert account.max_pending_chunks == 1
     assert account.is_gated(100, has_resume_inflight=False, num_running_reqs=0)
+
+
+def test_experimental_down_gate_blocks_when_c2e_backlog_reaches_cap() -> None:
+    account = LwdCloudDpAccount(0, max_down_inflight=2)
+    assert not account.down_gated()
+
+    account.note_c2e_enqueued()
+    account.note_c2e_enqueued()
+    assert account.down_gated()
+    assert account.is_gated(100, has_resume_inflight=False, num_running_reqs=0)
+
+    account.note_c2e_consumed()
+    assert not account.down_gated()
+    assert not account.is_gated(100, has_resume_inflight=False, num_running_reqs=0)
+
+
+def test_down_gate_disabled_by_default() -> None:
+    account = LwdCloudDpAccount(0)
+    for _ in range(100):
+        account.note_c2e_enqueued()
+    assert not account.down_gated()
+    assert not account.is_gated(100, has_resume_inflight=False, num_running_reqs=0)

@@ -146,8 +146,14 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         self._lwd_edge_share = lwd_config.topology.deployment.scene == "edge_share"
         connections = tuple(sorted(c.connection_id for c in lwd_config.connections))
         self._lwd_connections = connections
+        max_down_inflight = 0
+        host_dp = lwd_config.topology.deployment.data_plane_host
+        if host_dp is not None:
+            max_down_inflight = host_dp.max_down_inflight
         self._lwd_accounts: dict[LwdConnectionId, LwdCloudDpAccount] = {
-            connection_id: LwdCloudDpAccount(connection_id)
+            connection_id: LwdCloudDpAccount(
+                connection_id, max_down_inflight=max_down_inflight
+            )
             for connection_id in connections
         }
         self._lwd_aborted_req_ids: dict[LwdConnectionId, list[str]] = {
@@ -393,14 +399,18 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         return connection_id
 
     def _lwd_log_gate_transition(self, account: LwdCloudDpAccount) -> None:
-        held = account.pending_chunks() >= account.max_pending_chunks
+        held = (
+            account.pending_chunks() >= account.max_pending_chunks
+            or account.down_gated()
+        )
         if held != account.gate_held:
             account.gate_held = held
             lwd_logger.info(
-                "[edge-sched] prefill gate %s: %s pending_chunks=%d",
+                "[edge-sched] prefill gate %s: %s pending_chunks=%d down_inflight=%d",
                 "HOLD" if held else "OPEN",
                 account.connection_id,
                 account.pending_chunks(),
+                account.down_inflight,
             )
 
     def _lwd_embed_dispatchable(self) -> bool:
@@ -443,10 +453,16 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             return out
         return None
 
+    def lwd_note_c2e_received(self, connection_id: LwdConnectionId) -> None:
+        """Count one incoming c2e notify for the experimental DOWN gate
+        (see LwdCloudDpAccount.down_inflight)."""
+        self._lwd_accounts[connection_id].note_c2e_enqueued()
+
     def _lwd_schedule_unembed(self) -> SchedulerOutput:
         """Consume a c2e notify to produce an UNEMBED batch."""
         if self.unembed_notify_queue:
             dp_idx, notify = self.unembed_notify_queue.popleft()
+            self._lwd_accounts[dp_idx].note_c2e_consumed()
             return lwd_build_unembed_batch(dp_idx, notify)
         return SchedulerOutput.make_empty()
 

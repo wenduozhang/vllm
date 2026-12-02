@@ -21,8 +21,7 @@ surface used by the assembly layer:
     reuse (pool depth = in-flight cap, carries backpressure);
   * send / recv / fail -- data and protocol error paths;
   * wait_ready / close -- lifecycle;
-  * recv_discard (optional in daemon, absent in embedded) -- discard
-    pre-post for skip.
+  * recv_discard -- discard pre-post for skip (embedded and daemon).
 """
 
 from __future__ import annotations
@@ -405,6 +404,7 @@ class LwdUcxDaemonPort:
             "put_thresh": cfg.put_thresh,
             "hs_timeout_s": cfg.hs_timeout_s,
             "early_max": cfg.early_max,
+            "expect_timeout_s": cfg.expect_timeout_s,
             "pool_staging": cfg.pool_staging,
             # QoS travels with the attach: the daemon owns the channel, so it
             # must inject IB_TRAFFIC_CLASS/IB_SL and mark the handshake TOS

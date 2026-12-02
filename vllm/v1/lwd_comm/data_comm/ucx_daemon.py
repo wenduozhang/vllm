@@ -93,6 +93,7 @@ class _Session:
             hs_timeout_s=float(req.get("hs_timeout_s", 5.0)),
             token=int(req["token"]),
             early_max=int(req.get("early_max", 0)),
+            expect_timeout_s=float(req.get("expect_timeout_s", 5.0)),
             pool_staging=bool(req.get("pool_staging", False)),
             traffic_class=req.get("traffic_class"),
             sl=req.get("sl"),
@@ -276,7 +277,7 @@ class _Session:
             self._pending_recvs.append((tag, op_id))
             self._serve_pending_recvs()
         elif kind == shm.CMD_RECV_DISCARD:
-            self._ch.recv(tag, cb=None)
+            self._ch.recv_discard(tag)
         elif kind == shm.CMD_RECV_RELEASE:
             if 0 <= block_idx < self._n_recv:
                 self._free_recv.put(block_idx)

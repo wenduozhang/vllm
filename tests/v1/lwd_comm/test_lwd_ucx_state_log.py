@@ -4,9 +4,9 @@
 
 The snapshot used to be logged every 10s per channel whatever the state,
 which floods the log of an idle deployment with all-zero lines. What matters
-here is the gating: an idle channel stays silent, pending work is reported on
-the lwd logger (silent by default), and a dangling pre-post keeps the vllm
-error log instead of the snapshot.
+here is the gating: an idle channel stays silent, and pending work is reported
+on the lwd logger (silent by default). A dangling pre-post is handled by
+_enforce_expect_timeout (fail-fast), not by the snapshot.
 """
 
 from __future__ import annotations
@@ -109,21 +109,6 @@ def test_broken_link_is_reported(logs) -> None:
 
     (line,) = info_log.info_lines
     assert "broken=True" in line
-
-
-def test_dangling_pre_post_keeps_the_error_log(logs) -> None:
-    error_log, info_log = logs
-    ch = _channel(
-        _expects={5: deque([object()])},
-        _expects_t0=_NOW - ucx_channel._EXPECTS_STUCK_S - 1.0,
-    )
-
-    ch._log_state(_NOW)
-
-    (line,) = error_log.error_lines
-    assert "recv expects stuck" in line
-    # the stuck report replaces the snapshot for this tick
-    assert info_log.info_lines == []
 
 
 def test_fresh_pre_post_is_not_stuck(logs) -> None:

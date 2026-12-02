@@ -55,6 +55,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdC2eNotify,
     LwdCloudParamsNotify,
     LwdCloudToEdgeMessage,
+    LwdDownAck,
     LwdEdgeToCloudMessage,
     LwdMessage,
     LwdPrefixReadyNotify,
@@ -503,6 +504,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 LwdRangeNotify,
                 LwdRequestNotify,
                 LwdAbortNotify,
+                LwdDownAck,
             ),
         ):
             return False
@@ -565,6 +567,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 ],
             )
             self._lwd_handle_range_notify(connection_id, msg)
+            return
+        if isinstance(msg, LwdDownAck):
+            self.scheduler.lwd_note_down_ack(connection_id, msg.watermark)
             return
         if not isinstance(msg, (LwdRequestNotify, LwdAbortNotify)):
             return
@@ -1047,6 +1052,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     )
                 peer = next(iter(peers))
                 assert peer is not None
+                self.scheduler.lwd_note_down_sent(
+                    self._lwd_connection_of(peer), notify.down_seqno
+                )
                 restored = msgspec.structs.replace(
                     notify,
                     req_ids=[

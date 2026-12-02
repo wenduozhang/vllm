@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from vllm.config.lwd import LwdConnectionId
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import (
     LwdBatch,
@@ -95,14 +96,55 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self.lwd_hash_block_size = 0
         self.lwd_prefix_hits: dict[str, int] = {}
         self.lwd_refill_sender = None
+        # Experimental DOWN credit flow control: per-connection acknowledged /
+        # sent DOWN watermarks. The gate holds decode while the cloud is ahead
+        # of the edge's acknowledged consumption by more than the window.
+        self._lwd_down_acked: dict[LwdConnectionId, int] = {}
+        self._lwd_down_sent: dict[LwdConnectionId, int] = {}
+        self._lwd_down_window = 0
+        lwd_config = self.vllm_config.lwd_config
+        if lwd_config is not None:
+            host_dp = lwd_config.topology.deployment.data_plane_host
+            if host_dp is not None:
+                self._lwd_down_window = host_dp.down_credit_window
         lwd_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
 
     def has_requests(self) -> bool:
         """Keep the engine alive until an abort-only worker notice is sent."""
         return bool(self._lwd_abort_pending) or super().has_requests()
 
+    def _lwd_down_gated(self) -> bool:
+        """Experimental credit flow control: hold decode when the cloud is
+        ahead of the edge's acknowledged DOWN consumption by the window."""
+        if self._lwd_down_window <= 0:
+            return False
+        in_flight = 0
+        for connection, sent in self._lwd_down_sent.items():
+            in_flight += sent - self._lwd_down_acked.get(connection, -1)
+        return in_flight >= self._lwd_down_window
+
+    def lwd_note_down_ack(
+        self, connection_id: LwdConnectionId, watermark: int
+    ) -> None:
+        """Record the edge's DOWN consumption watermark (engine -> scheduler)."""
+        self._lwd_down_acked[connection_id] = max(
+            self._lwd_down_acked.get(connection_id, -1), watermark
+        )
+
+    def lwd_note_down_sent(
+        self, connection_id: LwdConnectionId, down_seqno: int
+    ) -> None:
+        """Record the highest DOWN seqno sent (engine -> scheduler)."""
+        if down_seqno < 0:
+            return
+        self._lwd_down_sent[connection_id] = max(
+            self._lwd_down_sent.get(connection_id, -1), down_seqno
+        )
+
     def _lwd_schedule_step(self) -> SchedulerOutput:
         decode_ids = self._lwd_collect_decode_requests()
+        if self._lwd_down_gated():
+            decode_ids = []
         decode_exact = self._lwd_compute_decode_consumption(decode_ids)
         room = self.max_num_scheduled_tokens - decode_exact
         windows = self._lwd_collect_prefill_windows(room)

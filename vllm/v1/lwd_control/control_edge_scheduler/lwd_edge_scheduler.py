@@ -61,6 +61,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LWD_NOT_FINISHED,
     LwdC2eNotify,
     LwdCloudParamsNotify,
+    LwdDownAck,
     LwdEdgeToCloudMessage,
     LwdRangeItem,
     LwdRangeNotify,
@@ -147,9 +148,14 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         connections = tuple(sorted(c.connection_id for c in lwd_config.connections))
         self._lwd_connections = connections
         max_down_inflight = 0
+        down_credit_window = 0
         host_dp = lwd_config.topology.deployment.data_plane_host
         if host_dp is not None:
             max_down_inflight = host_dp.max_down_inflight
+            down_credit_window = host_dp.down_credit_window
+        self._lwd_down_credit_window = down_credit_window
+        self._lwd_down_consumed: dict[LwdConnectionId, int] = {}
+        self._lwd_down_last_acked: dict[LwdConnectionId, int] = {}
         self._lwd_accounts: dict[LwdConnectionId, LwdCloudDpAccount] = {
             connection_id: LwdCloudDpAccount(
                 connection_id, max_down_inflight=max_down_inflight
@@ -458,6 +464,23 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         (see LwdCloudDpAccount.down_inflight)."""
         self._lwd_accounts[connection_id].note_c2e_enqueued()
 
+    def _lwd_note_down_consumed(
+        self, connection_id: LwdConnectionId, down_seqno: int
+    ) -> None:
+        """Advance the DOWN consumption watermark and ACK it to the cloud
+        (experimental credit flow control; no-op when the window is off)."""
+        if self._lwd_down_credit_window <= 0 or down_seqno < 0:
+            return
+        consumed = max(self._lwd_down_consumed.get(connection_id, -1), down_seqno)
+        self._lwd_down_consumed[connection_id] = consumed
+        last = self._lwd_down_last_acked.get(connection_id, -1)
+        ack_batch = max(1, self._lwd_down_credit_window // 4)
+        if consumed - last < ack_batch:
+            return
+        assert self.lwd_send_to_cloud is not None, "cloud not connected"
+        self.lwd_send_to_cloud(connection_id, LwdDownAck(watermark=consumed))
+        self._lwd_down_last_acked[connection_id] = consumed
+
     def _lwd_schedule_unembed(self) -> SchedulerOutput:
         """Consume a c2e notify to produce an UNEMBED batch."""
         if self.unembed_notify_queue:
@@ -495,6 +518,9 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 else {}
             )
             outputs, finished = self._lwd_deliver_unembed(notify, sampled)
+            self._lwd_note_down_consumed(
+                batch.batch_meta.connection_id, notify.down_seqno
+            )
         # EMBED batches have no local accounting: progress was advanced
         # optimistically during scheduling.
         self._lwd_release_expired_admission_metadata()

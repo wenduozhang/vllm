@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Overflow / discard / expect-deadline guards of the UCX channel.
+"""Overflow / discard guards of the UCX channel.
 
 Regression tests for the fatal data-plane defects:
 
 * an early-store overflow evicts the OLDEST parked frame (ERROR-logged),
   records its tag, and never tears the link down; a later recv for the
   evicted tag fails immediately as a per-request error;
-* a pre-posted receive unanswered past the deadline fails only that recv op
-  (a per-request error) instead of hanging forever or breaking the link;
 * a discard pre-post (skip path) consumes a frame without occupying an
-  expect slot, so it can dangle harmlessly and never trips the deadline.
+  expect slot, so it can dangle harmlessly.
 """
 
 from __future__ import annotations
@@ -22,8 +20,6 @@ import pytest
 
 from vllm.v1.lwd_comm.data_comm import ucx_channel
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel, LwdUcxOp
-
-_NOW = 100.0
 
 
 class _Capture:
@@ -47,13 +43,11 @@ def _channel(**state: Any) -> LwdUcxChannel:
     ch = object.__new__(LwdUcxChannel)
     ch._name = "t"
     ch._expects: dict[int, deque[LwdUcxOp]] = {}
-    ch._expects_t0 = 0.0
     ch._early: dict[int, deque[bytes]] = {}
     ch._early_count = 0
     ch._early_max = 4
     ch._discard: dict[int, int] = {}
     ch._dropped: set[int] = set()
-    ch._expect_timeout_s = 5.0
     for key, value in state.items():
         setattr(ch, key, value)
     return ch
@@ -170,56 +164,3 @@ def test_deliver_pairs_a_real_expect_before_discard(monkeypatch) -> None:
     # the discard stays armed: a real expect takes the frame, not the discard
     assert ch._discard == {7: 1}
     assert failures == []
-
-
-# --- defect 2: expect deadline -----------------------------------------
-
-def test_expect_deadline_fails_only_the_stuck_recv(monkeypatch, log) -> None:
-    failures: list[BaseException] = []
-    _patch_fail_all(monkeypatch, failures)
-    op = LwdUcxOp(5)
-    ch = _channel(
-        _expects={5: deque([op])},
-        _expects_t0=_NOW - 6.0,
-        _expect_timeout_s=5.0,
-    )
-
-    ch._enforce_expect_timeout(_NOW)
-
-    # the channel is never failed on a stuck recv
-    assert failures == []
-    # only the stuck recv op fails (a per-request error); the stream stays up
-    assert op.done() and op.error is not None
-    assert ch._expects == {}
-    assert ch._expects_t0 == 0.0
-    assert log.error_lines
-
-
-def test_expect_deadline_ignores_fresh_pre_post(monkeypatch, log) -> None:
-    failures: list[BaseException] = []
-    _patch_fail_all(monkeypatch, failures)
-    ch = _channel(
-        _expects={5: deque([LwdUcxOp(5)])},
-        _expects_t0=_NOW - 1.0,
-        _expect_timeout_s=5.0,
-    )
-
-    ch._enforce_expect_timeout(_NOW)
-
-    assert failures == []
-    assert log.error_lines == []
-
-
-def test_expect_deadline_disabled_when_zero(monkeypatch, log) -> None:
-    failures: list[BaseException] = []
-    _patch_fail_all(monkeypatch, failures)
-    ch = _channel(
-        _expects={5: deque([LwdUcxOp(5)])},
-        _expects_t0=_NOW - 60.0,
-        _expect_timeout_s=0.0,
-    )
-
-    ch._enforce_expect_timeout(_NOW)
-
-    assert failures == []
-    assert log.error_lines == []

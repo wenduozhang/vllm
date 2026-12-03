@@ -42,9 +42,8 @@ Interface contract (hard requirements):
     arrival consumes one post, i.e. MPI-like streaming recv); a frame
     that arrives before its post is parked per tag in FIFO order (one tag
     sent repeatedly loses nothing), bounded to early_max entries in
-    total -- an overflow drops the newest frame (ERROR-logged) and keeps
-    the oldest, so the tagged stream stays aligned and the dropped frame's
-    request fails as a per-request error;
+    total -- an overflow evicts the oldest parked frame (ERROR-logged) and
+    records its tag, so a later recv for it fails as a per-request error;
   * recv_into(tag, addr, cap): on completion the data is in addr; until
     then addr belongs to the library (the receive side still relays
     through an internal block, i.e. one host copy into addr; exact-tag
@@ -154,9 +153,10 @@ _ucp_request_cancel = _bind_request_cancel()
 # --------------------------------------------------------------------- #
 # Configuration (construction-time; defaults stay light)                #
 # --------------------------------------------------------------------- #
-# How long a pre-posted receive may wait for its frame before the link is
-# failed (fail-fast on a lost/missing frame); 0 disables the deadline.
-_EXPECT_TIMEOUT_S = 5.0
+class LwdUcxFrameDropped(RuntimeError):
+    """A recv op was failed because its frame was dropped by the early-store
+    overflow (the channel is not broken). Callers drop the affected request
+    instead of tearing the connection down."""
 
 
 @dataclass
@@ -182,9 +182,6 @@ class LwdUcxConfig:
                  Default 0 validates nothing, it only asks both peers to
                  agree.
     early_max:   bound on stored early frames (count; 0 = n_blocks).
-    expect_timeout_s: how long a pre-posted receive may wait for its frame
-                 before the link is failed (fail-fast on a lost frame;
-                 0 disables the deadline).
     traffic_class: IB Traffic Class / RoCEv2 DSCP (None = UCX auto:
                  RoCEv2 takes the port's global TC, else 106). Same on
                  both peers.
@@ -200,7 +197,6 @@ class LwdUcxConfig:
     hs_timeout_s: float = 5.0
     token: int = 0
     early_max: int = 0  # total early-frame store bound (0 = n_blocks)
-    expect_timeout_s: float = _EXPECT_TIMEOUT_S
     traffic_class: int | None = None
     sl: int | None = None
     pool_staging: bool = False  # True: this channel's pool blocks serve only as
@@ -533,7 +529,6 @@ class LwdUcxChannel:
         self._hs_timeout_s = max(1.0, float(c.hs_timeout_s))
         self._token = int(c.token)
         self._early_max = c.early_max or self._n_blocks
-        self._expect_timeout_s = max(0.0, float(c.expect_timeout_s))
         self._pool_staging = bool(c.pool_staging)
         self._name = name or "ucx-chan"
         self._role = ""  # "connect" / "serve" (for logging)
@@ -549,10 +544,8 @@ class LwdUcxChannel:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
         # recv pairing: tag -> queue of waiters (one tag may be pre-posted several
-        # times, each arrival consumes one); _expects_t0 = the moment the queue
-        # went from empty to non-empty (used for stuck detection)
+        # times, each arrival consumes one)
         self._expects: dict[int, deque[LwdUcxOp]] = {}
-        self._expects_t0 = 0.0
         # early frames (arrived before the post): tag -> FIFO of bytes (one tag
         # sent repeatedly loses nothing, arrivals pair up with posts one by one);
         # total count bounded by _early_max
@@ -1309,52 +1302,9 @@ class LwdUcxChannel:
                     "[ucx-chan] %s progress error (continuing): %r", self._name, exc
                 )
             now = time.monotonic()
-            self._enforce_expect_timeout(now)
             if now - last_log >= _STATE_SNAPSHOT_S:
                 last_log = now
                 self._log_state(now)
-
-    def _enforce_expect_timeout(self, now: float) -> None:
-        """Fail one unanswered pre-posted receive past the deadline.
-
-        Runs every IO-loop iteration (it only reads timestamps) so the
-        deadline is hit promptly rather than on the next snapshot tick. A
-        frame normally arrives in milliseconds, so a pre-post unanswered this
-        long is a lost/dropped frame. Only the stuck recv op is failed (a
-        per-request error): the tagged stream and the link stay intact, so a
-        single lost frame never escalates into a reconnect.
-        """
-        if (
-            self._expect_timeout_s > 0
-            and self._expects
-            and self._expects_t0
-            and now - self._expects_t0 >= self._expect_timeout_s
-        ):
-            oldest = min(self._expects)
-            q = self._expects[oldest]
-            op = q.popleft()
-            if not q:
-                del self._expects[oldest]
-            logger.error(
-                "[ucx-chan] %s recv tag=%d unanswered %.1fs (deadline %.1fs): "
-                "failing this recv only (frame lost/dropped); its request "
-                "fails, the channel stays up",
-                self._name,
-                oldest,
-                now - self._expects_t0,
-                self._expect_timeout_s,
-            )
-            op._finish(
-                error=RuntimeError(
-                    f"[ucx-chan] {self._name} recv tag={oldest} unanswered for "
-                    f"{now - self._expects_t0:.1f}s "
-                    f"(deadline {self._expect_timeout_s:.1f}s)"
-                )
-            )
-            if not self._expects:
-                self._expects_t0 = 0.0
-            else:
-                self._expects_t0 = now
 
     def _log_state(self, now: float) -> None:
         """Report the pending work of this channel, but only when it has any.
@@ -1362,8 +1312,7 @@ class LwdUcxChannel:
         Runs on the IO thread, once per snapshot tick of the IO loop. An
         all-idle channel reports nothing: zero sends, zero expects and an
         empty early store say no more than "no traffic", and logging that per
-        channel every tick floods the log of an idle deployment. A dangling
-        pre-post is handled by _enforce_expect_timeout (fail-fast), not here.
+        channel every tick floods the log of an idle deployment.
         """
         if not (self._send_reqs or self._expects or self._early_count or self._broken):
             return
@@ -1663,14 +1612,12 @@ class LwdUcxChannel:
             # instead of parking an expect that can never pair.
             self._dropped.discard(tag)
             op._finish(
-                error=RuntimeError(
+                error=LwdUcxFrameDropped(
                     f"[ucx-chan] {self._name} frame tag={tag} was dropped "
                     "(early-store overflow); its request fails"
                 )
             )
             return
-        if not self._expects:
-            self._expects_t0 = time.monotonic()
         self._expects.setdefault(tag, deque()).append(op)
 
     def _deliver(self, tag: int, data: bytes) -> None:
@@ -1680,8 +1627,6 @@ class LwdUcxChannel:
             if not q:
                 del self._expects[tag]
             self._settle(op, data)
-            if not self._expects:
-                self._expects_t0 = 0.0
             return
         if self._discard.get(tag):
             # A discard pre-post is armed for this tag: drop the frame (the
@@ -1744,7 +1689,6 @@ class LwdUcxChannel:
                 with contextlib.suppress(Exception):
                     op._finish(error=error)
         self._expects.clear()
-        self._expects_t0 = 0.0
         self._early.clear()
         self._early_count = 0
         self._discard.clear()

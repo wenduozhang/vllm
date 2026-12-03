@@ -404,7 +404,6 @@ class LwdUcxDaemonPort:
             "put_thresh": cfg.put_thresh,
             "hs_timeout_s": cfg.hs_timeout_s,
             "early_max": cfg.early_max,
-            "expect_timeout_s": cfg.expect_timeout_s,
             "pool_staging": cfg.pool_staging,
             # QoS travels with the attach: the daemon owns the channel, so it
             # must inject IB_TRAFFIC_CLASS/IB_SL and mark the handshake TOS

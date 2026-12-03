@@ -5,8 +5,7 @@
 The snapshot used to be logged every 10s per channel whatever the state,
 which floods the log of an idle deployment with all-zero lines. What matters
 here is the gating: an idle channel stays silent, and pending work is reported
-on the lwd logger (silent by default). A dangling pre-post is handled by
-_enforce_expect_timeout (fail-fast), not by the snapshot.
+on the lwd logger (silent by default).
 """
 
 from __future__ import annotations
@@ -49,7 +48,6 @@ def _channel(**state: Any) -> LwdUcxChannel:
     ch = object.__new__(LwdUcxChannel)
     ch._name = "t"
     ch._expects = {}
-    ch._expects_t0 = 0.0
     ch._send_reqs = {}
     ch._early_count = 0
     ch._broken = False
@@ -111,9 +109,9 @@ def test_broken_link_is_reported(logs) -> None:
     assert "broken=True" in line
 
 
-def test_fresh_pre_post_is_not_stuck(logs) -> None:
+def test_parked_expect_is_reported(logs) -> None:
     error_log, info_log = logs
-    ch = _channel(_expects={5: deque([object()])}, _expects_t0=_NOW - 1.0)
+    ch = _channel(_expects={5: deque([object()])})
 
     ch._log_state(_NOW)
 

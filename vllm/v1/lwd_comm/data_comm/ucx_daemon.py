@@ -93,7 +93,6 @@ class _Session:
             hs_timeout_s=float(req.get("hs_timeout_s", 5.0)),
             token=int(req["token"]),
             early_max=int(req.get("early_max", 0)),
-            expect_timeout_s=float(req.get("expect_timeout_s", 5.0)),
             pool_staging=bool(req.get("pool_staging", False)),
             traffic_class=req.get("traffic_class"),
             sl=req.get("sl"),

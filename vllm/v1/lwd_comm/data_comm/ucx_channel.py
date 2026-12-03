@@ -42,8 +42,9 @@ Interface contract (hard requirements):
     arrival consumes one post, i.e. MPI-like streaming recv); a frame
     that arrives before its post is parked per tag in FIFO order (one tag
     sent repeatedly loses nothing), bounded to early_max entries in
-    total -- an overflow fails the link fast rather than silently
-    dropping a frame;
+    total -- an overflow drops the newest frame (ERROR-logged) and keeps
+    the oldest, so the tagged stream stays aligned and the dropped frame's
+    request fails as a per-request error;
   * recv_into(tag, addr, cap): on completion the data is in addr; until
     then addr belongs to the library (the receive side still relays
     through an internal block, i.e. one host copy into addr; exact-tag
@@ -560,6 +561,9 @@ class LwdUcxChannel:
         # discard pre-posts (skip path): tag -> count of frames to drop on
         # arrival; kept out of _expects so they never trip the deadline.
         self._discard: dict[int, int] = {}
+        # tags of frames dropped by the early-store overflow; a recv posted
+        # for one of these fails immediately (its frame is already gone).
+        self._dropped: set[int] = set()
         # request pointer -> completion routing (send/put: (op, tag, size))
         self._send_reqs: dict[int, tuple[LwdUcxOp, int, int]] = {}
         # request pointer -> (block, pool kind), used to re-post
@@ -780,8 +784,9 @@ class LwdUcxChannel:
         One tag may be pre-posted many times (queue style). A frame that
         arrives first goes to the early store (per-tag FIFO, so one tag
         sent repeatedly loses nothing; total count bounded by
-        cfg.early_max -- an overflow fails the link fast instead of
-        silently dropping a frame, which would corrupt the tag stream).
+        cfg.early_max -- an overflow drops the newest frame and logs ERROR,
+        and that frame's request fails as a per-request error, the link
+        stays up).
         """
         self._check_open()
         _check_tag(tag)
@@ -933,6 +938,7 @@ class LwdUcxChannel:
         self._early.clear()
         self._early_count = 0
         self._discard.clear()
+        self._dropped.clear()
         self._send_reqs.clear()
 
     def _cancel_posted_recvs(self) -> None:
@@ -1157,6 +1163,7 @@ class LwdUcxChannel:
             self._early.clear()
             self._early_count = 0
             self._discard.clear()
+            self._dropped.clear()
             self._link = link
             self._ep_err = None
             self._broken = False
@@ -1308,15 +1315,14 @@ class LwdUcxChannel:
                 self._log_state(now)
 
     def _enforce_expect_timeout(self, now: float) -> None:
-        """Fail fast when a pre-posted receive has been unanswered past the
-        deadline.
+        """Fail one unanswered pre-posted receive past the deadline.
 
         Runs every IO-loop iteration (it only reads timestamps) so the
         deadline is hit promptly rather than on the next snapshot tick. A
         frame normally arrives in milliseconds, so a pre-post unanswered this
-        long is a lost/missing frame; failing the link (and every in-flight
-        op with it) turns a permanent hang into an explicit error the broken
-        link recovery handles.
+        long is a lost/dropped frame. Only the stuck recv op is failed (a
+        per-request error): the tagged stream and the link stay intact, so a
+        single lost frame never escalates into a reconnect.
         """
         if (
             self._expect_timeout_s > 0
@@ -1325,24 +1331,30 @@ class LwdUcxChannel:
             and now - self._expects_t0 >= self._expect_timeout_s
         ):
             oldest = min(self._expects)
+            q = self._expects[oldest]
+            op = q.popleft()
+            if not q:
+                del self._expects[oldest]
             logger.error(
-                "[ucx-chan] %s recv expects stuck %.1fs (deadline %.1fs): "
-                "oldest_tag=%d tags=%d early=%d -- the peer never sent the "
-                "frame or the wire dropped it; failing the link",
+                "[ucx-chan] %s recv tag=%d unanswered %.1fs (deadline %.1fs): "
+                "failing this recv only (frame lost/dropped); its request "
+                "fails, the channel stays up",
                 self._name,
+                oldest,
                 now - self._expects_t0,
                 self._expect_timeout_s,
-                oldest,
-                len(self._expects),
-                self._early_count,
             )
-            self._fail_all_pending(
-                RuntimeError(
+            op._finish(
+                error=RuntimeError(
                     f"[ucx-chan] {self._name} recv tag={oldest} unanswered for "
                     f"{now - self._expects_t0:.1f}s "
                     f"(deadline {self._expect_timeout_s:.1f}s)"
                 )
             )
+            if not self._expects:
+                self._expects_t0 = 0.0
+            else:
+                self._expects_t0 = now
 
     def _log_state(self, now: float) -> None:
         """Report the pending work of this channel, but only when it has any.
@@ -1645,6 +1657,18 @@ class LwdUcxChannel:
                 del self._early[tag]
             self._settle(op, data)
             return
+        if tag in self._dropped:
+            # this frame was dropped by the early-store overflow before the
+            # consumer could receive it: fail the recv (its request) at once
+            # instead of parking an expect that can never pair.
+            self._dropped.discard(tag)
+            op._finish(
+                error=RuntimeError(
+                    f"[ucx-chan] {self._name} frame tag={tag} was dropped "
+                    "(early-store overflow); its request fails"
+                )
+            )
+            return
         if not self._expects:
             self._expects_t0 = time.monotonic()
         self._expects.setdefault(tag, deque()).append(op)
@@ -1667,29 +1691,26 @@ class LwdUcxChannel:
                 del self._discard[tag]
             return
         # Arrived early: no pre-post to pair with, so park it per tag in FIFO
-        # order (symmetric with the pre-post queue; one tag sent repeatedly
-        # loses nothing). The store is bounded by early_max -- an overflow
-        # fails the link fast instead of silently evicting the oldest frame,
-        # which is exactly the frame the consumer is about to receive and
-        # dropping it would corrupt the tag stream.
+        # order. The store is bounded by early_max; on overflow the OLDEST
+        # parked frame is evicted (kept drop semantics) and its tag recorded
+        # in _dropped so a later recv for it fails as a per-request error.
         if self._early_count >= self._early_max:
+            old_tag = next(t for t, dq in self._early.items() if dq)
             logger.error(
-                "[ucx-chan] %s early store overflow (%d frames >= %d) on "
-                "tag=%d: the consumer is lagging the producer; failing the "
-                "link instead of silently dropping a frame (raise early_max "
-                "or gate injection)",
+                "[ucx-chan] %s early store overflow (%d frames >= %d): "
+                "dropping oldest tag=%d (not yet consumed; its request will "
+                "fail) -- raise cfg.early_max or gate injection",
                 self._name,
                 self._early_count,
                 self._early_max,
-                tag,
+                old_tag,
             )
-            self._fail_all_pending(
-                RuntimeError(
-                    f"[ucx-chan] {self._name} early store overflow "
-                    f"({self._early_count} >= {self._early_max})"
-                )
-            )
-            return
+            dq = self._early[old_tag]
+            dq.popleft()
+            self._early_count -= 1
+            if not dq:
+                del self._early[old_tag]
+            self._dropped.add(old_tag)
         self._early.setdefault(tag, deque()).append(data)
         self._early_count += 1
 
@@ -1727,6 +1748,7 @@ class LwdUcxChannel:
         self._early.clear()
         self._early_count = 0
         self._discard.clear()
+        self._dropped.clear()
         self._reset_put_state()
         self._broken_event.set()
         logger.error(

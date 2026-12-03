@@ -4,10 +4,11 @@
 
 Regression tests for the fatal data-plane defects:
 
-* an early-store overflow must fail fast instead of silently evicting the
-  oldest frame (the frame the consumer is about to receive);
-* a pre-posted receive unanswered past the deadline must fail the link
-  instead of hanging forever;
+* an early-store overflow evicts the OLDEST parked frame (ERROR-logged),
+  records its tag, and never tears the link down; a later recv for the
+  evicted tag fails immediately as a per-request error;
+* a pre-posted receive unanswered past the deadline fails only that recv op
+  (a per-request error) instead of hanging forever or breaking the link;
 * a discard pre-post (skip path) consumes a frame without occupying an
   expect slot, so it can dangle harmlessly and never trips the deadline.
 """
@@ -51,6 +52,7 @@ def _channel(**state: Any) -> LwdUcxChannel:
     ch._early_count = 0
     ch._early_max = 4
     ch._discard: dict[int, int] = {}
+    ch._dropped: set[int] = set()
     ch._expect_timeout_s = 5.0
     for key, value in state.items():
         setattr(ch, key, value)
@@ -67,7 +69,7 @@ def _patch_fail_all(monkeypatch: Any, failures: list[BaseException]) -> None:
 
 # --- defect 1: overflow must not silently evict -----------------------
 
-def test_early_store_overflow_fails_fast_instead_of_dropping(monkeypatch, log) -> None:
+def test_early_store_overflow_drops_oldest_and_records_tag(monkeypatch, log) -> None:
     failures: list[BaseException] = []
     _patch_fail_all(monkeypatch, failures)
     ch = _channel(
@@ -78,12 +80,29 @@ def test_early_store_overflow_fails_fast_instead_of_dropping(monkeypatch, log) -
 
     ch._deliver(3, b"c")
 
-    assert len(failures) == 1
-    assert "overflow" in str(failures[0])
-    # nothing parked and nothing silently evicted
+    # no link teardown on overflow: the channel is never failed
+    assert failures == []
+    # the OLDEST parked frame (tag=1) is evicted, the incoming (tag=3) parked
+    assert ch._early == {2: deque([b"b"]), 3: deque([b"c"])}
     assert ch._early_count == 2
-    assert 3 not in ch._early
+    # the evicted tag is recorded so a later recv for it fails
+    assert ch._dropped == {1}
     assert log.error_lines
+
+
+def test_recv_for_a_dropped_tag_fails_immediately(monkeypatch) -> None:
+    failures: list[BaseException] = []
+    _patch_fail_all(monkeypatch, failures)
+    op = LwdUcxOp(1)
+    ch = _channel(_dropped={1})
+
+    ch._do_recv(1, op)
+
+    # the recv op fails at once (its frame was dropped), nothing parks
+    assert op.done() and op.error is not None
+    assert failures == []
+    assert ch._dropped == set()
+    assert ch._expects == {}
 
 
 def test_early_store_within_capacity_parks_frames(monkeypatch, log) -> None:
@@ -155,19 +174,24 @@ def test_deliver_pairs_a_real_expect_before_discard(monkeypatch) -> None:
 
 # --- defect 2: expect deadline -----------------------------------------
 
-def test_expect_deadline_fails_the_link(monkeypatch, log) -> None:
+def test_expect_deadline_fails_only_the_stuck_recv(monkeypatch, log) -> None:
     failures: list[BaseException] = []
     _patch_fail_all(monkeypatch, failures)
+    op = LwdUcxOp(5)
     ch = _channel(
-        _expects={5: deque([LwdUcxOp(5)])},
+        _expects={5: deque([op])},
         _expects_t0=_NOW - 6.0,
         _expect_timeout_s=5.0,
     )
 
     ch._enforce_expect_timeout(_NOW)
 
-    assert len(failures) == 1
-    assert "unanswered" in str(failures[0])
+    # the channel is never failed on a stuck recv
+    assert failures == []
+    # only the stuck recv op fails (a per-request error); the stream stays up
+    assert op.done() and op.error is not None
+    assert ch._expects == {}
+    assert ch._expects_t0 == 0.0
     assert log.error_lines
 
 

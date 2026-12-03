@@ -23,6 +23,7 @@ single-cloud behaviour.
 from __future__ import annotations
 
 import copy
+import time
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -116,6 +117,10 @@ def _lwd_first_connection(
     )
 
 
+_EDGE_UNEMBED_PERF_LOG_S = 5.0
+"""Seconds between INFO-level edge DOWN-consumption latency snapshots."""
+
+
 class LwdEdgeScheduler(LwdBaseScheduler):
     """Per-cloud-DP routing/gating + chunked prefill scheduling +
     control-plane egress (RangeNotify/seqno)."""
@@ -192,7 +197,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # c2e notify queue: appended by the control-plane IO thread with the
         # delivering link's dp_idx, consumed within a scheduling step to
         # produce an UNEMBED batch
-        self.unembed_notify_queue: deque[tuple[LwdConnectionId, LwdC2eNotify]] = deque()
+        self.unembed_notify_queue: deque[tuple[LwdConnectionId, LwdC2eNotify, float]] = deque()
+        self._lwd_unembed_perf_t0 = time.monotonic()
+        self._lwd_unembed_perf_steps = 0
+        self._lwd_unembed_perf_max_wait_s = 0.0
         # Per-model-family admission metadata: whole-prompt M-RoPE
         # positions for multimodal families. Computed once at admission from
         # the real prompt (only the edge holds it) and announced with the
@@ -481,11 +489,53 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         self.lwd_send_to_cloud(connection_id, LwdDownAck(watermark=consumed))
         self._lwd_down_last_acked[connection_id] = consumed
 
+    def _lwd_log_unembed_dequeue(
+        self, connection_id: LwdConnectionId, notify: LwdC2eNotify, enqueued_at: float
+    ) -> None:
+        """Measure the edge-side DOWN consumption latency.
+
+        queue_wait is the time a c2e notify sat in ``unembed_notify_queue``
+        before the edge got a step to consume it: a growing value means
+        consumption is falling behind the cloud's injection (the backlog
+        signal). Per-step detail logs at DEBUG; a throttled INFO snapshot
+        reports the max wait and backlog so ``VLLM_LWD_LOG_LEVEL=info`` gives
+        a read without flooding.
+        """
+        wait_s = time.monotonic() - enqueued_at
+        lwd_logger.debug(
+            "[Lwd][edge-perf] unembed dequeue %s seqno=%d queue_wait=%.2fms "
+            "queue_len=%d reqs=%d hidden_numel=%d",
+            connection_id,
+            notify.down_seqno,
+            wait_s * 1000,
+            len(self.unembed_notify_queue),
+            len(notify.req_ids),
+            notify.hidden_num_elements,
+        )
+        self._lwd_unembed_perf_steps += 1
+        self._lwd_unembed_perf_max_wait_s = max(
+            self._lwd_unembed_perf_max_wait_s, wait_s
+        )
+        now = time.monotonic()
+        if now - self._lwd_unembed_perf_t0 >= _EDGE_UNEMBED_PERF_LOG_S:
+            lwd_logger.info(
+                "[Lwd][edge-perf] unembed snapshot %.1fs steps=%d "
+                "max_queue_wait=%.2fms queue_len=%d",
+                now - self._lwd_unembed_perf_t0,
+                self._lwd_unembed_perf_steps,
+                self._lwd_unembed_perf_max_wait_s * 1000,
+                len(self.unembed_notify_queue),
+            )
+            self._lwd_unembed_perf_t0 = now
+            self._lwd_unembed_perf_steps = 0
+            self._lwd_unembed_perf_max_wait_s = 0.0
+
     def _lwd_schedule_unembed(self) -> SchedulerOutput:
         """Consume a c2e notify to produce an UNEMBED batch."""
         if self.unembed_notify_queue:
-            dp_idx, notify = self.unembed_notify_queue.popleft()
+            dp_idx, notify, enqueued_at = self.unembed_notify_queue.popleft()
             self._lwd_accounts[dp_idx].note_c2e_consumed()
+            self._lwd_log_unembed_dequeue(dp_idx, notify, enqueued_at)
             return lwd_build_unembed_batch(dp_idx, notify)
         return SchedulerOutput.make_empty()
 

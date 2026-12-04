@@ -235,6 +235,14 @@ _DEFAULT_HS_TIMEOUT_S = 5.0
 # IO-thread state snapshot cadence.
 _STATE_SNAPSHOT_S = 10.0
 
+# IO-loop task poll interval: how long the IO thread blocks waiting for an
+# app task before it re-runs _progress_link to harvest link completions
+# (the harvest is what delivers a frame that landed while the thread was
+# otherwise idle). 1ms bounds that delivery latency while keeping idle
+# wakeups cheap (~1kHz per channel); lower it to shrink latency further
+# (0.0002 is the floor already used by the link-progress busy loop).
+_IO_TASK_POLL_S = 0.001
+
 
 def _log_ucx_env_once() -> None:
     global _UCX_ENV_LOGGED
@@ -1254,9 +1262,9 @@ class LwdUcxChannel:
             # kept); only once ready does a break fail fast
             if self._ready.is_set() or self._broken or self._stopped:
                 with contextlib.suppress(queue.Empty):
-                    task = self._q.get(timeout=0.005)
+                    task = self._q.get(timeout=_IO_TASK_POLL_S)
             else:
-                time.sleep(0.005)
+                time.sleep(_IO_TASK_POLL_S)
             if task is None and self._stopped:
                 break
             if task is not None:

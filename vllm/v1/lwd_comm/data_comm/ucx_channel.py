@@ -159,6 +159,13 @@ class LwdUcxFrameDropped(RuntimeError):
     instead of tearing the connection down."""
 
 
+class LwdUcxLinkReplaced(RuntimeError):
+    """In-flight recv ops were failed because the link was replaced (a
+    reconnect). The connection itself is not fatally broken: callers drop the
+    affected recvs and let the transport re-arm on the new link instead of
+    aborting the connection."""
+
+
 @dataclass
 class LwdUcxConfig:
     """Transport configuration for one channel.
@@ -1147,7 +1154,7 @@ class LwdUcxChannel:
                 # restarted): fail them all -- a restarted peer invalidates the tag
                 # sequence, so waiting on them is a dead end
                 self._fail_all_pending(
-                    RuntimeError("link replaced: in-flight ops dropped")
+                    LwdUcxLinkReplaced("link replaced: in-flight ops dropped")
                 )
             old = self._link
             self._link = None

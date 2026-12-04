@@ -536,7 +536,19 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             dp_idx, notify, enqueued_at = self.unembed_notify_queue.popleft()
             self._lwd_accounts[dp_idx].note_c2e_consumed()
             self._lwd_log_unembed_dequeue(dp_idx, notify, enqueued_at)
-            return lwd_build_unembed_batch(dp_idx, notify)
+            out = lwd_build_unembed_batch(dp_idx, notify)
+            # Experimental DOWN prefetch (D): scan for the next notify of the
+            # SAME connection — edge_share interleaves N clouds in one FIFO,
+            # so the head is usually another connection and a naive peek would
+            # almost never prefetch. Attach its recv meta so the worker
+            # pre-posts that receive and overlaps its H2D with this batch.
+            for next_dp, next_notify, _ in self.unembed_notify_queue:
+                if next_dp == dp_idx and next_notify.hidden_num_elements > 0:
+                    meta = out.lwd_batch.batch_meta
+                    meta.prefetch_seqno = next_notify.down_seqno
+                    meta.prefetch_num_elements = next_notify.hidden_num_elements
+                    break
+            return out
         return SchedulerOutput.make_empty()
 
     def update_from_output(self, scheduler_output, model_runner_output):

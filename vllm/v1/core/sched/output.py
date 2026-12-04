@@ -88,6 +88,11 @@ class LwdUnembedBatch:
     )  # diagnostic bypass: per-request accepted token ids from cloud (skip-sample mode)
     connection_id: LwdConnectionId = LwdConnectionId(0, 0, 0)
     """Full edge -> cloud DP connection; the worker selects its DOWN channel."""
+    # Experimental DOWN prefetch (D): recv meta of the NEXT unembed batch,
+    # filled by the scheduler's one-step lookahead so the worker can pre-post
+    # the receive and overlap its H2D with this batch's compute. -1 = none.
+    prefetch_seqno: int = -1
+    prefetch_num_elements: int = 0
 
 
 @dataclass

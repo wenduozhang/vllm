@@ -18,6 +18,13 @@ from vllm.config.lwd import LwdConnectionId
 
 LWD_MAX_PENDING_CHUNKS = 10
 
+# Experimental DOWN in-flight gate: bound how many c2e (unembed) notifies a
+# connection may have queued before the edge stops announcing new prefill.
+# 0 disables the gate (current behaviour). This is a coarse, lagging bound on
+# the DOWN early-store pressure (one c2e notify trails one already-sent DOWN
+# frame) -- the real fix is end-to-end DOWN credit flow control (RFC).
+LWD_MAX_DOWN_INFLIGHT = 0
+
 
 class LwdCloudDpAccount:
     """The edge-side bookkeeping of one edge -> cloud DP connection."""
@@ -26,11 +33,13 @@ class LwdCloudDpAccount:
         self,
         connection_id: LwdConnectionId | int,
         max_pending_chunks: int = LWD_MAX_PENDING_CHUNKS,
+        max_down_inflight: int = LWD_MAX_DOWN_INFLIGHT,
     ) -> None:
         if isinstance(connection_id, int):
             connection_id = LwdConnectionId(0, 0, connection_id)
         self.connection_id = connection_id
         self.max_pending_chunks = max_pending_chunks
+        self.max_down_inflight = max_down_inflight
         self.prefix_use_eagle = False
         self.prefix_alignment_tokens = 0
         self.prefix_alignment_required = False
@@ -40,6 +49,9 @@ class LwdCloudDpAccount:
         self.pending_batches: dict[int, set[str]] = {}
         """seqno -> in-batch request ids awaiting UP send completion, request
         settlement, or a covering send watermark."""
+        self.down_inflight = 0
+        """Experimental: c2e notifies queued but not yet consumed (a proxy
+        for outstanding DOWN frames)."""
         self.gate_held = False
         """Gate state of the last transition, for HOLD/OPEN logging only."""
 
@@ -61,6 +73,21 @@ class LwdCloudDpAccount:
 
     def pending_chunks(self) -> int:
         return len(self.pending_batches)
+
+    def note_c2e_enqueued(self) -> None:
+        """Count one c2e notify queued for this connection (DOWN in flight)."""
+        self.down_inflight += 1
+
+    def note_c2e_consumed(self) -> None:
+        """Release one c2e notify consumed by an unembed step."""
+        self.down_inflight = max(0, self.down_inflight - 1)
+
+    def down_gated(self) -> bool:
+        """Whether the experimental DOWN in-flight cap is reached."""
+        return (
+            self.max_down_inflight > 0
+            and self.down_inflight >= self.max_down_inflight
+        )
 
     def note_send_watermark(self, watermark: int) -> None:
         """Release this DP's batches whose sends completed in order."""
@@ -91,12 +118,14 @@ class LwdCloudDpAccount:
         A resume in flight is exempt (finish in-flight chunks before new
         ones; also prevents a max_num_seqs=1 config from deadlocking on
         itself). Otherwise the engine is gated when its request slots are
-        full or its pending chunks reached the cap. Slot occupancy comes
-        from the native edge running queue, so waiting requests never
-        block their own admission.
+        full, its pending chunks reached the cap, or the experimental DOWN
+        in-flight cap is reached. Slot occupancy comes from the native edge
+        running queue, so waiting requests never block their own admission.
         """
         if has_resume_inflight:
             return False
         if num_running_reqs >= max_num_running_reqs:
             return True
-        return self.pending_chunks() >= self.max_pending_chunks
+        if self.pending_chunks() >= self.max_pending_chunks:
+            return True
+        return self.down_gated()

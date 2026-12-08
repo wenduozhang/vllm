@@ -42,7 +42,8 @@ Interface contract (hard requirements):
     arrival consumes one post, i.e. MPI-like streaming recv); a frame
     that arrives before its post is parked per tag in FIFO order (one tag
     sent repeatedly loses nothing), bounded to early_max entries in
-    total;
+    total -- an overflow evicts the oldest parked frame (ERROR-logged) and
+    records its tag, so a later recv for it fails as a per-request error;
   * recv_into(tag, addr, cap): on completion the data is in addr; until
     then addr belongs to the library (the receive side still relays
     through an internal block, i.e. one host copy into addr; exact-tag
@@ -152,6 +153,12 @@ _ucp_request_cancel = _bind_request_cancel()
 # --------------------------------------------------------------------- #
 # Configuration (construction-time; defaults stay light)                #
 # --------------------------------------------------------------------- #
+class LwdUcxFrameDropped(RuntimeError):
+    """A recv op was failed because its frame was dropped by the early-store
+    overflow (the channel is not broken). Callers drop the affected request
+    instead of tearing the connection down."""
+
+
 @dataclass
 class LwdUcxConfig:
     """Transport configuration for one channel.
@@ -225,10 +232,8 @@ _HS_SESSION = int.from_bytes(os.urandom(8), "little")
 _UCX_ENV_LOGGED = False
 _DEFAULT_HS_TIMEOUT_S = 5.0
 
-# IO-thread state snapshot cadence, and how long a pre-posted receive may
-# dangle before it is reported as stuck (frames normally arrive in ms).
+# IO-thread state snapshot cadence.
 _STATE_SNAPSHOT_S = 10.0
-_EXPECTS_STUCK_S = 5.0
 
 
 def _log_ucx_env_once() -> None:
@@ -539,15 +544,19 @@ class LwdUcxChannel:
             for blk in self._pool.blocks:
                 self._pool.release(blk)
         # recv pairing: tag -> queue of waiters (one tag may be pre-posted several
-        # times, each arrival consumes one); _expects_t0 = the moment the queue
-        # went from empty to non-empty (used for stuck detection)
+        # times, each arrival consumes one)
         self._expects: dict[int, deque[LwdUcxOp]] = {}
-        self._expects_t0 = 0.0
         # early frames (arrived before the post): tag -> FIFO of bytes (one tag
         # sent repeatedly loses nothing, arrivals pair up with posts one by one);
         # total count bounded by _early_max
         self._early: dict[int, deque[bytes]] = {}
         self._early_count = 0
+        # discard pre-posts (skip path): tag -> count of frames to drop on
+        # arrival; kept out of _expects so they never trip the deadline.
+        self._discard: dict[int, int] = {}
+        # tags of frames dropped by the early-store overflow; a recv posted
+        # for one of these fails immediately (its frame is already gone).
+        self._dropped: set[int] = set()
         # request pointer -> completion routing (send/put: (op, tag, size))
         self._send_reqs: dict[int, tuple[LwdUcxOp, int, int]] = {}
         # request pointer -> (block, pool kind), used to re-post
@@ -768,8 +777,9 @@ class LwdUcxChannel:
         One tag may be pre-posted many times (queue style). A frame that
         arrives first goes to the early store (per-tag FIFO, so one tag
         sent repeatedly loses nothing; total count bounded by
-        cfg.early_max -- on overflow the globally oldest entry is dropped
-        and a warning is logged).
+        cfg.early_max -- an overflow drops the newest frame and logs ERROR,
+        and that frame's request fails as a per-request error, the link
+        stays up).
         """
         self._check_open()
         _check_tag(tag)
@@ -796,6 +806,15 @@ class LwdUcxChannel:
         op = LwdUcxOp(tag, cb=cb, into_addr=addr, into_cap=cap)
         self._q.put(("recv", tag, op))
         return op
+
+    def recv_discard(self, tag: int) -> None:
+        """Pre-post a discard receive: the next frame with this tag is
+        dropped (the skip path for a seqno the peer may or may not have
+        sent). It occupies no expect slot, so it never trips the expect
+        deadline and produces no completion."""
+        self._check_open()
+        _check_tag(tag)
+        self._q.put(("discard", tag))
 
     def on_broken(self, cb: Callable[[BaseException], None]) -> None:
         """Broken-link callback (runs on the IO thread): fires after every
@@ -911,6 +930,8 @@ class LwdUcxChannel:
         self._expects.clear()
         self._early.clear()
         self._early_count = 0
+        self._discard.clear()
+        self._dropped.clear()
         self._send_reqs.clear()
 
     def _cancel_posted_recvs(self) -> None:
@@ -1134,6 +1155,8 @@ class LwdUcxChannel:
             # replays) and would misalign the new tag sequence
             self._early.clear()
             self._early_count = 0
+            self._discard.clear()
+            self._dropped.clear()
             self._link = link
             self._ep_err = None
             self._broken = False
@@ -1237,7 +1260,17 @@ class LwdUcxChannel:
             if task is None and self._stopped:
                 break
             if task is not None:
-                if not self._ready.is_set() or self._broken:
+                if task[0] == "discard":
+                    # Best-effort discard: when the link is down there is no
+                    # frame stream to drop from, and nothing to fail.
+                    if self._ready.is_set() and not self._broken:
+                        try:
+                            self._do_discard(task[1])
+                        except Exception as exc:  # noqa: BLE001
+                            self._broken = True
+                            self._broken_event.set()
+                            logger.error("[ucx-chan] %s broken: %r", self._name, exc)
+                elif not self._ready.is_set() or self._broken:
                     task[-1]._finish(
                         error=RuntimeError(
                             f"ucx channel {self._name} not available ("
@@ -1254,13 +1287,14 @@ class LwdUcxChannel:
                         )
                     )
                     continue
-                try:
-                    self._dispatch(task)
-                except Exception as exc:  # noqa: BLE001
-                    self._broken = True
-                    self._broken_event.set()
-                    task[-1]._finish(error=exc)
-                    logger.error("[ucx-chan] %s broken: %r", self._name, exc)
+                else:
+                    try:
+                        self._dispatch(task)
+                    except Exception as exc:  # noqa: BLE001
+                        self._broken = True
+                        self._broken_event.set()
+                        task[-1]._finish(error=exc)
+                        logger.error("[ucx-chan] %s broken: %r", self._name, exc)
             try:
                 self._progress_link()
             except Exception as exc:  # noqa: BLE001
@@ -1278,27 +1312,8 @@ class LwdUcxChannel:
         Runs on the IO thread, once per snapshot tick of the IO loop. An
         all-idle channel reports nothing: zero sends, zero expects and an
         empty early store say no more than "no traffic", and logging that per
-        channel every tick floods the log of an idle deployment. A dangling
-        pre-post is a real fault, so it keeps the vllm error log and replaces
-        the snapshot for that tick.
+        channel every tick floods the log of an idle deployment.
         """
-        if (
-            self._expects
-            and self._expects_t0
-            and now - self._expects_t0 > _EXPECTS_STUCK_S
-        ):
-            # pre-posts dangling >5s: the frame never came (the peer never sent
-            # it, or the wire dropped it) or consumption stalled -- frames
-            # normally arrive in milliseconds, so a persistent gap is odd
-            logger.error(
-                "[ucx-chan] %s recv expects stuck %.1fs: tags=%d min_tag=%d early=%d",
-                self._name,
-                now - self._expects_t0,
-                len(self._expects),
-                min(self._expects),
-                self._early_count,
-            )
-            return
         if not (self._send_reqs or self._expects or self._early_count or self._broken):
             return
         lwd_logger.info(
@@ -1333,6 +1348,8 @@ class LwdUcxChannel:
         if task[0] == "send":
             _, tag, addr, size, op = task
             self._do_send(tag, addr, size, op)
+        elif task[0] == "discard":
+            self._do_discard(task[1])
         else:
             _, tag, op = task
             self._do_recv(tag, op)
@@ -1569,6 +1586,17 @@ class LwdUcxChannel:
             if not self._broken:
                 self._send_ack(tag)
 
+    def _do_discard(self, tag: int) -> None:
+        """Arm a discard pre-post on the IO thread (recv_discard task)."""
+        q = self._early.get(tag)
+        if q:
+            q.popleft()
+            self._early_count -= 1
+            if not q:
+                del self._early[tag]
+            return
+        self._discard[tag] = self._discard.get(tag, 0) + 1
+
     def _do_recv(self, tag: int, op: LwdUcxOp) -> None:
         q = self._early.get(tag)
         if q:
@@ -1578,8 +1606,18 @@ class LwdUcxChannel:
                 del self._early[tag]
             self._settle(op, data)
             return
-        if not self._expects:
-            self._expects_t0 = time.monotonic()
+        if tag in self._dropped:
+            # this frame was dropped by the early-store overflow before the
+            # consumer could receive it: fail the recv (its request) at once
+            # instead of parking an expect that can never pair.
+            self._dropped.discard(tag)
+            op._finish(
+                error=LwdUcxFrameDropped(
+                    f"[ucx-chan] {self._name} frame tag={tag} was dropped "
+                    "(early-store overflow); its request fails"
+                )
+            )
+            return
         self._expects.setdefault(tag, deque()).append(op)
 
     def _deliver(self, tag: int, data: bytes) -> None:
@@ -1589,19 +1627,26 @@ class LwdUcxChannel:
             if not q:
                 del self._expects[tag]
             self._settle(op, data)
-            if not self._expects:
-                self._expects_t0 = 0.0
             return
-        # arrived early: no pre-post to pair with, so park it per tag in FIFO
-        # order (symmetric with the pre-post queue; one tag sent repeatedly loses
-        # nothing); bounded by early_max, and on overflow the globally oldest
-        # entry is dropped with a warning
+        if self._discard.get(tag):
+            # A discard pre-post is armed for this tag: drop the frame (the
+            # skip path for a seqno the peer may have sent).
+            self._discard[tag] -= 1
+            if self._discard[tag] == 0:
+                del self._discard[tag]
+            return
+        # Arrived early: no pre-post to pair with, so park it per tag in FIFO
+        # order. The store is bounded by early_max; on overflow the OLDEST
+        # parked frame is evicted (kept drop semantics) and its tag recorded
+        # in _dropped so a later recv for it fails as a per-request error.
         if self._early_count >= self._early_max:
             old_tag = next(t for t, dq in self._early.items() if dq)
-            logger.warning(
-                "[ucx-chan] %s early store full (%d): drop tag=%d"
-                "-- raise cfg.early_max or pre-post sooner",
+            logger.error(
+                "[ucx-chan] %s early store overflow (%d frames >= %d): "
+                "dropping oldest tag=%d (not yet consumed; its request will "
+                "fail) -- raise cfg.early_max or gate injection",
                 self._name,
+                self._early_count,
                 self._early_max,
                 old_tag,
             )
@@ -1610,6 +1655,7 @@ class LwdUcxChannel:
             self._early_count -= 1
             if not dq:
                 del self._early[old_tag]
+            self._dropped.add(old_tag)
         self._early.setdefault(tag, deque()).append(data)
         self._early_count += 1
 
@@ -1643,9 +1689,10 @@ class LwdUcxChannel:
                 with contextlib.suppress(Exception):
                     op._finish(error=error)
         self._expects.clear()
-        self._expects_t0 = 0.0
         self._early.clear()
         self._early_count = 0
+        self._discard.clear()
+        self._dropped.clear()
         self._reset_put_state()
         self._broken_event.set()
         logger.error(

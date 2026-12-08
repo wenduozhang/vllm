@@ -232,6 +232,17 @@ class LwdFinishNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-
     publish_cache: bool = True
 
 
+class LwdDownAck(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+    """Edge -> cloud. DOWN consumption watermark for credit flow control.
+
+    The connection is derived from the peer; the message carries only the
+    highest ``down_seqno`` the edge has fully consumed (unembedded). The
+    cloud gates its DOWN send by ``watermark + down_credit_window``.
+    """
+
+    watermark: int
+
+
 class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
     """Cloud -> edge. Scheduling limits both sides must agree on.
 
@@ -304,6 +315,7 @@ LwdEdgeToCloudMessage: TypeAlias = (
     | LwdAbortNotify
     | LwdGenChainNotify
     | LwdFinishNotify
+    | LwdDownAck
 )
 LwdCloudToEdgeMessage: TypeAlias = (
     LwdCloudParamsNotify | LwdC2eNotify | LwdPrefixReadyNotify | LwdRefillNotify

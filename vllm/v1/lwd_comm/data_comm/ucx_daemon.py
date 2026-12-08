@@ -276,7 +276,7 @@ class _Session:
             self._pending_recvs.append((tag, op_id))
             self._serve_pending_recvs()
         elif kind == shm.CMD_RECV_DISCARD:
-            self._ch.recv(tag, cb=None)
+            self._ch.recv_discard(tag)
         elif kind == shm.CMD_RECV_RELEASE:
             if 0 <= block_idx < self._n_recv:
                 self._free_recv.put(block_idx)

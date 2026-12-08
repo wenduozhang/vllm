@@ -106,6 +106,20 @@ class LwdHostDataPlane:
     down_buffer_size: LwdCount = 32
     """DOWN (cloud->edge) block size in MB; identical on both peers."""
 
+    max_down_inflight: Annotated[int, Field(strict=True, ge=0)] = 0
+    """Experimental DOWN in-flight gate (edge side): bound on queued-but-
+    unconsumed c2e notifies per connection before the edge holds new
+    prefill admission. 0 disables the gate. This is a coarse, lagging
+    bound on the host DOWN early-store pressure (one c2e notify trails one
+    already-sent DOWN frame); the durable fix is end-to-end DOWN credit
+    flow control (RFC)."""
+
+    down_credit_window: Annotated[int, Field(strict=True, ge=0)] = 0
+    """Experimental end-to-end DOWN credit window (both sides): the number
+    of DOWN frames the cloud may send ahead of the edge's acknowledged
+    consumption. 0 disables credit flow control. Must be below the host
+    DOWN early-store capacity (4096); both peers must use the same value."""
+
     deployment: Literal["in_process", "sidecar"] = "in_process"
     """"in_process" = the transport runs inside each engine process;
     "sidecar" = one dedicated transport daemon per host owns the

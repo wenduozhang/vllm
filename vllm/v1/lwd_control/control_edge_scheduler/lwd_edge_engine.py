@@ -101,6 +101,25 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     scheduler: LwdEdgeScheduler
 
     def _lwd_prepare(self, vllm_config: Any) -> None:
+        # DOWN prefetch hint MQs must exist before super().__init__ spawns the
+        # executor workers: create_down_hint_mq() publishes the handle through
+        # the environment, and only processes spawned after that see it.
+        self._lwd_down_hint_mqs: dict[Any, Any] = {}
+        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
+            create_down_hint_mq,
+            register_down_hint_sender,
+        )
+
+        dp_idx = vllm_config.parallel_config.data_parallel_index
+        for connection in vllm_config.lwd_config.connections:
+            connection_id = connection.connection_id
+            if connection_id.dp_idx != dp_idx:
+                continue
+            mq = create_down_hint_mq(connection_id)
+            self._lwd_down_hint_mqs[connection_id] = mq
+            register_down_hint_sender(
+                lambda hint, mq=mq: mq.enqueue(hint), connection_id
+            )
         # Hash the MM identity pre-worker, like the cloud front-end does:
         # Ascend model construction normalizes hf_config in place.
         self._lwd_processor_fingerprint: bytes | None = None
@@ -280,6 +299,17 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 (connection_id, msg, time.monotonic())
             )
             self.scheduler.lwd_note_c2e_received(connection_id)
+            if msg.hidden_num_elements > 0:
+                from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
+                    lwd_make_down_hint,
+                    post_down_hint,
+                )
+
+                post_down_hint(
+                    lwd_make_down_hint(
+                        connection_id, msg.down_seqno, msg.hidden_num_elements
+                    )
+                )
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
             return True
         return False

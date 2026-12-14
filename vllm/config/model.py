@@ -2019,10 +2019,6 @@ class ModelConfig:
         return self._model_info.supports_pp
 
     @property
-    def is_lora_supported(self) -> bool:
-        return self._model_info.supports_lora
-
-    @property
     def is_attention_free(self) -> bool:
         return self._model_info.is_attention_free
 
@@ -2285,7 +2281,7 @@ class ModelConfig:
 
     @property
     def is_quantized(self) -> bool:
-        return self.model_arch_config.quantization_config is not None
+        return getattr(self.hf_config, "quantization_config", None) is not None
 
     def is_nvfp4_quantized(self) -> bool:
         quant_config = self.model_arch_config.quantization_config

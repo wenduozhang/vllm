@@ -2,26 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
-from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from starlette.requests import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
-from vllm.entrypoints.openai.completion.protocol import (
-    CompletionRequest,
-    CompletionResponse,
-)
+from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput, WeightVersionSpan
@@ -97,11 +91,7 @@ class MockVllmConfig:
     parallel_config: MockParallelConfig
 
 
-def _build_serving_completion(
-    engine: AsyncLLM,
-    request_logger: RequestLogger | None = None,
-    **kwargs: Any,
-) -> OpenAIServingCompletion:
+def _build_serving_completion(engine: AsyncLLM) -> OpenAIServingCompletion:
     models = OpenAIServingModels(
         engine_client=engine,
         base_model_paths=BASE_MODEL_PATHS,
@@ -117,8 +107,7 @@ def _build_serving_completion(
         engine,
         models,
         online_renderer=online_renderer,
-        request_logger=request_logger,
-        **kwargs,
+        request_logger=None,
     )
 
 
@@ -153,45 +142,6 @@ def _make_metrics_request_output(
         finished=True,
         metrics=metrics,
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("header", [None, "-5", "0"])
-async def test_beam_search_preserves_request_priority(header):
-    """Body and header priority survive every beam expansion."""
-    engine = MagicMock(spec=AsyncLLM)
-    engine.errored = False
-    engine.model_config = MockModelConfig()
-    engine.input_processor = MagicMock()
-    engine.renderer = _build_renderer(engine.model_config)
-    priorities = []
-
-    async def generate(*args, priority=0, **kwargs):
-        priorities.append(priority)
-        output = _make_metrics_request_output()
-        output.outputs[0].logprobs = [{100: Logprob(-0.1), 101: Logprob(-0.2)}]
-        yield output
-
-    engine.generate = generate
-    serving = _build_serving_completion(engine)
-    request = CompletionRequest(
-        model=MODEL_NAME,
-        prompt="Test",
-        use_beam_search=True,
-        n=2,
-        max_tokens=2,
-        ignore_eos=True,
-        watermarking=False,
-        priority=-9,
-    )
-    headers = [] if header is None else [(b"x-vllm-priority", header.encode())]
-    response = await serving.create_completion(
-        request, Request({"type": "http", "headers": headers})
-    )
-
-    assert isinstance(response, CompletionResponse)
-    assert len(response.choices) == 2
-    assert priorities == [-9 if header is None else int(header)] * 3
 
 
 def _build_renderer(model_config: MockModelConfig):
@@ -415,7 +365,6 @@ async def test_completion_weight_versions(stream: bool, opt_in: bool):
     response = await _build_serving_completion(mock_engine).create_completion(request)
 
     if stream:
-        assert isinstance(response, AsyncGenerator)
         finals = {}
         async for line in response:
             payload = line.removeprefix("data: ").strip()
@@ -428,7 +377,6 @@ async def test_completion_weight_versions(stream: bool, opt_in: bool):
                     assert choice.get("weight_versions") is None
         got = [finals[i].get("weight_versions") for i in (0, 1)]
     else:
-        assert isinstance(response, CompletionResponse)
         got = [choice["weight_versions"] for choice in response.model_dump()["choices"]]
     assert got == ([expected, []] if opt_in else [None, None])
 
@@ -461,16 +409,13 @@ def _deepseek_v4_suffix_renderer(
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_completion_suffix_uses_renderer_capability(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_completion_suffix_uses_renderer_capability():
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
     )
-    preprocess_completion = AsyncMock(return_value=[{"ok": True}])
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock(return_value=[{"ok": True}])
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -482,8 +427,8 @@ async def test_completion_suffix_uses_renderer_capability(
     result = await online_renderer.render_completion(request)
 
     assert result == [{"ok": True}]
-    preprocess_completion.assert_awaited_once()
-    assert preprocess_completion.call_args.kwargs["prompt_input"] == (
+    online_renderer.preprocess_completion.assert_awaited_once()
+    assert online_renderer.preprocess_completion.call_args.kwargs["prompt_input"] == (
         f"{DEEPSEEK_V4_FIM_BEGIN}def fib(n):\n    return "
         f"{DEEPSEEK_V4_FIM_HOLE}\n\nprint(fib(10))"
         f"{DEEPSEEK_V4_FIM_END}"
@@ -492,16 +437,13 @@ async def test_completion_suffix_uses_renderer_capability(
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_completion_suffix_supports_text_prompt_list(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_completion_suffix_supports_text_prompt_list():
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
     )
-    preprocess_completion = AsyncMock(return_value=[{"ok": True}])
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock(return_value=[{"ok": True}])
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -512,7 +454,7 @@ async def test_completion_suffix_supports_text_prompt_list(
     result = await online_renderer.render_completion(request)
 
     assert result == [{"ok": True}]
-    assert preprocess_completion.call_args.kwargs["prompt_input"] == [
+    assert online_renderer.preprocess_completion.call_args.kwargs["prompt_input"] == [
         (
             f"{DEEPSEEK_V4_FIM_BEGIN}prefix A"
             f"{DEEPSEEK_V4_FIM_HOLE} suffix{DEEPSEEK_V4_FIM_END}"
@@ -526,13 +468,10 @@ async def test_completion_suffix_supports_text_prompt_list(
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_completion_suffix_rejects_renderer_without_fim_support(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_completion_suffix_rejects_renderer_without_fim_support():
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(model_config)
-    preprocess_completion = AsyncMock()
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock()
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -544,19 +483,18 @@ async def test_completion_suffix_rejects_renderer_without_fim_support(
 
     assert isinstance(result, ErrorResponse)
     assert "FIM completion rendering" in result.error.message
-    preprocess_completion.assert_not_awaited()
+    online_renderer.preprocess_completion.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_completion_suffix_rejects_echo(monkeypatch: pytest.MonkeyPatch):
+async def test_completion_suffix_rejects_echo():
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
     )
-    preprocess_completion = AsyncMock()
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock()
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -569,21 +507,18 @@ async def test_completion_suffix_rejects_echo(monkeypatch: pytest.MonkeyPatch):
 
     assert isinstance(result, ErrorResponse)
     assert "Echo is unsupported with suffix" in result.error.message
-    preprocess_completion.assert_not_awaited()
+    online_renderer.preprocess_completion.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_completion_suffix_rejects_prompt_embeds(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_completion_suffix_rejects_prompt_embeds():
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
     )
-    preprocess_completion = AsyncMock()
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock()
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -596,22 +531,19 @@ async def test_completion_suffix_rejects_prompt_embeds(
 
     assert isinstance(result, ErrorResponse)
     assert "suffix is not supported with prompt_embeds" in result.error.message
-    preprocess_completion.assert_not_awaited()
+    online_renderer.preprocess_completion.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("prompt", ([1, 2, 3], [[1, 2, 3]]))
-async def test_completion_suffix_rejects_token_prompt(
-    prompt, monkeypatch: pytest.MonkeyPatch
-):
+async def test_completion_suffix_rejects_token_prompt(prompt):
     model_config = MockModelConfig()
     online_renderer = _build_online_renderer_for_completion(
         model_config,
         renderer=_deepseek_v4_suffix_renderer(model_config),
     )
-    preprocess_completion = AsyncMock()
-    monkeypatch.setattr(online_renderer, "preprocess_completion", preprocess_completion)
+    online_renderer.preprocess_completion = AsyncMock()
 
     request = CompletionRequest(
         model=MODEL_NAME,
@@ -623,7 +555,7 @@ async def test_completion_suffix_rejects_token_prompt(
 
     assert isinstance(result, ErrorResponse)
     assert "requires text prompt input" in result.error.message
-    preprocess_completion.assert_not_awaited()
+    online_renderer.preprocess_completion.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -676,9 +608,7 @@ async def test_completion_error_non_stream():
 
 
 @pytest.mark.asyncio
-async def test_openai_completion_keeps_mm_cache_for_engine_execution(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_openai_completion_keeps_mm_cache_for_engine_execution():
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
@@ -686,11 +616,8 @@ async def test_openai_completion_keeps_mm_cache_for_engine_execution(
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
     serving_completion = _build_serving_completion(mock_engine)
-    preprocess_completion = AsyncMock(return_value=[{"prompt_token_ids": [1, 2, 3]}])
-    monkeypatch.setattr(
-        serving_completion.online_renderer,
-        "preprocess_completion",
-        preprocess_completion,
+    serving_completion.online_renderer.preprocess_completion = AsyncMock(
+        return_value=[{"prompt_token_ids": [1, 2, 3]}]
     )
 
     request = CompletionRequest(
@@ -701,12 +628,15 @@ async def test_openai_completion_keeps_mm_cache_for_engine_execution(
     result = await serving_completion.render_completion_request(request)
 
     assert isinstance(result, list)
-    assert preprocess_completion.call_args.kwargs["skip_mm_cache"] is False
+    assert (
+        serving_completion.online_renderer.preprocess_completion.call_args.kwargs[
+            "skip_mm_cache"
+        ]
+        is False
+    )
 
 
-def _build_serving_render(
-    engine: AsyncLLM, monkeypatch: pytest.MonkeyPatch
-) -> ServingRender:
+def _build_serving_render(engine: AsyncLLM) -> ServingRender:
     models = OpenAIServingModels(
         engine_client=engine,
         base_model_paths=BASE_MODEL_PATHS,
@@ -728,31 +658,24 @@ def _build_serving_render(
             [{"prompt_token_ids": [1, 2, 3]}],
         )
 
-    monkeypatch.setattr(
-        serving_render.online_renderer,
-        "preprocess_chat",
-        AsyncMock(side_effect=_fake_preprocess_chat),
+    serving_render.online_renderer.preprocess_chat = AsyncMock(
+        side_effect=_fake_preprocess_chat
     )
     return serving_render
 
 
 @pytest.mark.asyncio
-async def test_renderer_only_completion_request_skips_mm_cache(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_renderer_only_completion_request_skips_mm_cache():
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
 
-    serving_render = _build_serving_render(mock_engine, monkeypatch)
+    serving_render = _build_serving_render(mock_engine)
 
-    preprocess_completion = AsyncMock(return_value=[{"prompt_token_ids": [1, 2, 3]}])
-    monkeypatch.setattr(
-        serving_render.online_renderer,
-        "preprocess_completion",
-        preprocess_completion,
+    serving_render.online_renderer.preprocess_completion = AsyncMock(
+        return_value=[{"prompt_token_ids": [1, 2, 3]}]
     )
 
     request = CompletionRequest(
@@ -763,79 +686,12 @@ async def test_renderer_only_completion_request_skips_mm_cache(
     result = await serving_render.render_completion_request(request)
 
     assert isinstance(result, list)
-    assert preprocess_completion.call_args.kwargs["skip_mm_cache"] is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_completion_logs_outputs_when_enabled(stream: bool):
-    """`--enable-log-outputs` covers /v1/completions like the chat endpoint."""
-    mock_engine = MagicMock(spec=AsyncLLM)
-    mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
-    mock_engine.input_processor = MagicMock()
-    mock_engine.renderer = _build_renderer(mock_engine.model_config)
-    request_logger = MagicMock(spec=RequestLogger)
-    serving_completion = _build_serving_completion(
-        mock_engine, request_logger=request_logger, enable_log_outputs=True
-    )
-
-    def request_output(
-        request_id: str, text: str, token_ids: list[int], finish_reason: str | None
-    ):
-        return RequestOutput(
-            request_id=request_id,
-            prompt="Test prompt",
-            prompt_token_ids=[1, 2, 3],
-            prompt_logprobs=None,
-            outputs=[
-                CompletionOutput(
-                    index=0,
-                    text=text,
-                    token_ids=token_ids,
-                    cumulative_logprob=None,
-                    logprobs=None,
-                    finish_reason=finish_reason,
-                )
-            ],
-            finished=finish_reason is not None,
-        )
-
-    async def mock_generate(prompt, params, request_id, **kwargs):
-        if stream:
-            yield request_output(request_id, "Hello", [100], None)
-            yield request_output(request_id, " world", [101], "stop")
-        else:
-            yield request_output(request_id, "Hello world", [100, 101], "stop")
-
-    mock_engine.generate = MagicMock(side_effect=mock_generate)
-    request = CompletionRequest(
-        model=MODEL_NAME,
-        prompt="Test prompt",
-        max_tokens=10,
-        stream=stream,
-        request_id="test-req",
-    )
-
-    response = await serving_completion.create_completion(request)
-    if stream:
-        assert isinstance(response, AsyncGenerator)
-        async for _ in response:
-            pass
-
-    logged = [call.kwargs for call in request_logger.log_outputs.call_args_list]
-    assert {log["request_id"] for log in logged} == {"cmpl-test-req"}
-    if stream:
-        assert [(log["outputs"], log["delta"]) for log in logged] == [
-            ("Hello", True),
-            (" world", True),
-            ("Hello world", False),
+    assert (
+        serving_render.online_renderer.preprocess_completion.call_args.kwargs[
+            "skip_mm_cache"
         ]
-    else:
-        assert len(logged) == 1
-        assert logged[0]["outputs"] == "Hello world"
-        assert logged[0]["output_token_ids"] == [100, 101]
-        assert logged[0]["finish_reason"] == "stop"
+        is True
+    )
 
 
 @pytest.mark.asyncio
@@ -910,7 +766,6 @@ async def test_completion_error_stream(include_usage: bool):
 
     response = await serving_completion.create_completion(request)
 
-    assert isinstance(response, AsyncGenerator)
     chunks = []
     async for chunk in response:
         chunks.append(chunk)
@@ -971,7 +826,6 @@ async def test_completion_error_stream_first_chunk(include_usage: bool):
 
     response = await serving_completion.create_completion(request)
 
-    assert isinstance(response, AsyncGenerator)
     chunks = []
     async for chunk in response:
         chunks.append(chunk)

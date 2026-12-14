@@ -88,9 +88,8 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] Spec Decode Eagle"
+- label: ":nvidia: (B200) Spec Decode Eagle Nightly"
   key: spec-decode-eagle-nightly-b200
-  automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
   optional: true
@@ -103,7 +102,6 @@ steps:
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Eagle Nightly"
-      automatic_shard: true
       dind: false
       device: mi355_1
       num_devices: 1
@@ -246,9 +244,8 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] Spec Decode Speculators + MTP"
+- label: ":nvidia: (B200) Spec Decode Speculators + MTP Nightly"
   key: spec-decode-speculators-mtp-nightly-b200
-  automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
   optional: true
@@ -263,7 +260,6 @@ steps:
   mirror:
     amd:
       label: ":amd: (MI355) Spec Decode Speculators + MTP Nightly"
-      automatic_shard: true
       dind: false
       device: mi355_1
       num_devices: 1
@@ -313,24 +309,24 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H200 MIG 18GB) Spec Decode Draft Model"
+- label: ":nvidia: (H200 MIG 18GB) Spec Decode Draft Model Shard %N"
   key: spec-decode-draft-model
-  automatic_shard: true
   timeout_in_minutes: 60
   device: h200_18gb
+  parallelism: 4
   source_file_dependencies:
     - vllm/v1/spec_decode/
     - vllm/v1/worker/gpu/spec_decode/
     - tests/v1/e2e/spec_decode/
   commands:
-    - pytest -v -s v1/e2e/spec_decode/draft_model/
+    - pytest -v -s v1/e2e/spec_decode/draft_model/ --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
   mirror:
     amd:
-      label: ":amd: (MI355 DPX) Spec Decode Draft Model"
-      automatic_shard: true
+      label: ":amd: (MI355 DPX) Spec Decode Draft Model Shard %N"
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 60
+      parallelism: 2
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -342,7 +338,7 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] Spec Decode Draft Model"
+- label: ":nvidia: (B200) Spec Decode Draft Model Nightly"
   key: spec-decode-draft-model-nightly-b200
   timeout_in_minutes: 40
   device: b200-k8s
@@ -375,7 +371,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H100) [Nightly] Speculators Correctness"
+- label: ":nvidia: (H100) Speculators Correctness Nightly"
   key: speculators-correctness
   timeout_in_minutes: 30
   device: h100
@@ -401,7 +397,7 @@ steps:
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] Spec Decode DeepSeek MTP Parallel Load"
+- label: ":nvidia: (B200) Spec Decode DeepSeek MTP Parallel Load"
   key: spec-decode-deepseek-mtp-parallel-load-2xb200-2xmi300
   timeout_in_minutes: 30
   device: b200-k8s
@@ -438,9 +434,8 @@ steps:
       - tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL DFlash"
+- label: ":nvidia: (H200 MIG 35GB) Spec Decode AL DFlash Nightly"
   key: spec-decode-dflash-nightly
-  automatic_shard: true
   timeout_in_minutes: 90
   device: h200_35gb
   optional: true
@@ -458,7 +453,6 @@ steps:
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Spec Decode AL DFlash Nightly"
-      automatic_shard: true
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 120
@@ -481,7 +475,7 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (B200) [Nightly] Spec Decode AL DFlash2"
+- label: ":nvidia: (B200) Spec Decode AL DFlash2 Nightly"
   key: spec-decode-dflash2-nightly-b200
   timeout_in_minutes: 60
   device: b200-k8s
@@ -522,7 +516,7 @@ steps:
       - vllm/model_executor/kernels/linear/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL DSpark"
+- label: ":nvidia: (H200 MIG 35GB) Spec Decode AL DSpark Nightly"
   key: spec-decode-dspark-nightly
   timeout_in_minutes: 60
   device: h200_35gb
@@ -562,7 +556,7 @@ steps:
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py
 
-- label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL MTP + Other Acceptance"
+- label: ":nvidia: (H200 MIG 35GB) Spec Decode AL MTP + Other Acceptance Nightly"
   key: spec-decode-mtp-other-acceptance-nightly
   timeout_in_minutes: 35
   device: h200_35gb

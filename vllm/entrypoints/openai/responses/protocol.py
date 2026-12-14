@@ -41,9 +41,6 @@ from openai.types.responses import (
 )
 from openai.types.responses import ResponseCreatedEvent as OpenAIResponseCreatedEvent
 from openai.types.responses import (
-    ResponseIncompleteEvent as OpenAIResponseIncompleteEvent,
-)
-from openai.types.responses import (
     ResponseInProgressEvent as OpenAIResponseInProgressEvent,
 )
 from openai.types.responses.response import IncompleteDetails, ToolChoice
@@ -60,11 +57,9 @@ from pydantic import (
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
-    MMPayload,
     PerRequestMetrics,
     StopParam,
     TopLogprobsParam,
-    resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
@@ -337,25 +332,15 @@ class ResponsesRequest(OpenAIBaseModel):
             "if the served model does not use priority scheduling."
         ),
     )
-    mm_payload: MMPayload = Field(
-        default="tensors",
+    return_mm_kwargs: bool = Field(
+        default=True,
         description=(
-            "What the render response's `features` carry for multimodal "
-            "items. 'tensors' serializes the processed tensors into "
-            "`kwargs_data` and `mm_metadata`. 'none' sets both to null for "
-            "callers that need only the token layout and item hashes, such as "
-            "cache-aware routers. Do not send a 'none' response to "
-            "`/inference/v1/generate` which reads a null `kwargs_data` as "
-            "every item being cached. Only supported on the render endpoints. "
-            "Ignored on regular generation endpoints."
-        ),
-    )
-    return_mm_kwargs: bool | None = Field(
-        default=None,
-        deprecated="return_mm_kwargs is deprecated in favor of the mm_payload field",
-        description=(
-            "Deprecated alias: false is the same as `mm_payload='none'`. "
-            "Ignored when `mm_payload` is set."
+            "If false, the render response's `features` set `kwargs_data` "
+            "and `mm_metadata` to null, for callers that need only the token "
+            "layout and item hashes, such as cache-aware routers. Do not send "
+            "such a response to `/inference/v1/generate`, which reads a null "
+            "`kwargs_data` as every item being cached. Only supported on the "
+            "render endpoints; ignored on regular generation endpoints."
         ),
     )
     cache_salt: str | None = Field(
@@ -582,11 +567,6 @@ class ResponsesRequest(OpenAIBaseModel):
             isinstance(self.include, list)
             and "message.output_text.logprobs" in self.include
         )
-
-    @model_validator(mode="before")
-    @classmethod
-    def apply_return_mm_kwargs_alias(cls, data: Any) -> Any:
-        return resolve_return_mm_kwargs_alias(data)
 
     @model_validator(mode="before")
     @classmethod
@@ -947,10 +927,6 @@ class ResponseCompletedEvent(OpenAIResponseCompletedEvent):
     response: ResponsesResponse  # type: ignore[override]
 
 
-class ResponseIncompleteEvent(OpenAIResponseIncompleteEvent):
-    response: ResponsesResponse  # type: ignore[override]
-
-
 class ResponseCreatedEvent(OpenAIResponseCreatedEvent):
     response: ResponsesResponse  # type: ignore[override]
 
@@ -963,7 +939,6 @@ StreamingResponsesResponse: TypeAlias = (
     ResponseCreatedEvent
     | ResponseInProgressEvent
     | ResponseCompletedEvent
-    | ResponseIncompleteEvent
     | ResponseOutputItemAddedEvent
     | ResponseOutputItemDoneEvent
     | ResponseContentPartAddedEvent

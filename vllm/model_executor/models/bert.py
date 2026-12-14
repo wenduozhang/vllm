@@ -18,7 +18,6 @@ from vllm.model_executor.layers.attention import (
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
-    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.pooler import (
@@ -787,9 +786,7 @@ class BertSpladeSparseEmbeddingModel(BertEmbeddingModel):
 
 
 @default_pooling_type(seq_pooling_type="CLS")
-class BertForSequenceClassification(
-    nn.Module, SupportsCrossEncoding, SupportsQuant, SupportsLoRA
-):
+class BertForSequenceClassification(nn.Module, SupportsCrossEncoding, SupportsQuant):
     """A model that uses Bert to provide embedding functionalities.
 
     This class encapsulates the BertModel and provides an interface for
@@ -803,12 +800,10 @@ class BertForSequenceClassification(
 
     is_pooling_model = True
     embedding_class: type[nn.Module] = BertEmbedding
-    packed_modules_mapping = {"qkv_proj": ["query", "key", "value"]}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
-        self.config = config
 
         self.num_labels = config.num_labels
         self.bert = BertPoolingModel(
@@ -816,12 +811,10 @@ class BertForSequenceClassification(
             prefix=maybe_prefix(prefix, "bert"),
             embedding_class=self.embedding_class,
         )
-        self.classifier = ReplicatedLinear(
+        self.classifier = nn.Linear(
             config.hidden_size,
             config.num_labels,
-            params_dtype=vllm_config.model_config.head_dtype,
-            return_bias=False,
-            prefix=maybe_prefix(prefix, "classifier"),
+            dtype=vllm_config.model_config.head_dtype,
         )
 
         pooler_config = vllm_config.model_config.pooler_config
@@ -864,15 +857,13 @@ class BertForSequenceClassification(
 
 @attn_type("encoder_only")
 @default_pooling_type(tok_pooling_type="ALL")
-class BertForTokenClassification(nn.Module, SupportsLoRA):
+class BertForTokenClassification(nn.Module):
     is_pooling_model = True
     embedding_class: type[nn.Module] = BertEmbedding
-    packed_modules_mapping = BertModel.packed_modules_mapping
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
-        self.config = config
         self.head_dtype = vllm_config.model_config.head_dtype
         self.num_labels = config.num_labels
         self.bert = BertModel(
@@ -880,12 +871,8 @@ class BertForTokenClassification(nn.Module, SupportsLoRA):
             prefix=maybe_prefix(prefix, "bert"),
             embedding_class=self.embedding_class,
         )
-        self.classifier = ReplicatedLinear(
-            config.hidden_size,
-            config.num_labels,
-            params_dtype=self.head_dtype,
-            prefix=maybe_prefix(prefix, "classifier"),
-            return_bias=False,
+        self.classifier = nn.Linear(
+            config.hidden_size, config.num_labels, dtype=self.head_dtype
         )
 
         pooler_config = vllm_config.model_config.pooler_config

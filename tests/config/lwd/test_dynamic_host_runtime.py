@@ -203,7 +203,7 @@ def _dynamic_lwd_config(role: str) -> LwdConfig:
                     else []
                 ),
             ],
-            "coordination": {"enabled": True, "placement_only": not cloud},
+            "coordination": {"enabled": True},
             **(
                 {}
                 if cloud

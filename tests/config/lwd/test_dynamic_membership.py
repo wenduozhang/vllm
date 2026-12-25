@@ -72,7 +72,6 @@ def local_payload(role: str) -> dict[str, Any]:
         ],
         "coordination": {
             "enabled": True,
-            **({} if cloud else {"placement_only": True}),
         },
         **(
             {}
